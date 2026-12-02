@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	orderclient "payment-service/internal/client/order"
 	"payment-service/internal/model"
 	"payment-service/internal/repository"
 	"payment-service/internal/schema"
 	"strconv"
+	"strings"
 
 	"github.com/edamasop/events"
+	"github.com/edamasop/messaging/tracing"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/sirupsen/logrus"
@@ -22,6 +25,7 @@ type PaymentService struct {
 	paymentRepository        repository.Payment
 	outboxRepository         repository.Outbox
 	txManager                repository.TxManager
+	orderClient              *orderclient.Client
 	log                      *logrus.Entry
 	client                   *http.Client
 	paymentServiceWebhookURL string
@@ -32,6 +36,7 @@ func NewPaymentService(
 	paymentRepository repository.Payment,
 	outboxRepository repository.Outbox,
 	txManager repository.TxManager,
+	orderClient *orderclient.Client,
 	log *logrus.Entry,
 	paymentServiceWebhookURL string,
 	paymentGatewayURL string,
@@ -40,56 +45,85 @@ func NewPaymentService(
 		paymentRepository:        paymentRepository,
 		outboxRepository:         outboxRepository,
 		txManager:                txManager,
+		orderClient:              orderClient,
 		paymentServiceWebhookURL: paymentServiceWebhookURL,
 		paymentGatewayURL:        paymentGatewayURL,
-		client:                   &http.Client{},
+		client:                   &http.Client{Transport: tracing.HTTPTransport(nil)},
 		log:                      log.WithFields(logrus.Fields{"service": "payment_service"}),
 	}
 }
 
-// InitializePayment creates a payment and asks the gateway for a checkout
-// session. It is idempotent per order: a redelivered order.created event, or a
-// double-clicked checkout button, returns the payment that already exists
-// instead of charging the customer twice.
+// InitializePayment is the explicit "start payment" command. It is idempotent
+// per order: a repeated call returns the live payment instead of charging the
+// customer twice.
+//
+// The order is read from order-service. The client cannot choose the amount,
+// currency or customer: those values come from the authoritative order row.
 func (p *PaymentService) InitializePayment(
 	ctx context.Context,
-	req schema.CreatePayment,
+	orderID int64,
 ) (*schema.PaymentResult, error) {
-	if req.OrderID <= 0 || req.CustomerID <= 0 {
-		return nil, fmt.Errorf("%w: order_id and customer_id must be positive", ErrInvalidArgument)
+	if orderID <= 0 {
+		return nil, fmt.Errorf("%w: order_id must be positive", ErrInvalidArgument)
 	}
 
-	existing, err := p.paymentRepository.GetLiveByOrderID(ctx, req.OrderID)
+	tracing.SetOrderID(ctx, orderID)
+
+	existing, err := p.paymentRepository.GetLiveByOrderID(ctx, orderID)
 	switch {
 	case err == nil:
+		tracing.SetPaymentID(ctx, existing.ID)
 		p.log.WithFields(logrus.Fields{
-			"order_id":   req.OrderID,
+			"order_id":   orderID,
 			"payment_id": existing.ID,
 			"status":     existing.Status,
 		}).Info("payment already exists for order; reusing it")
 
 		return p.paymentResult(existing, p.pendingRedirectURL(existing)), nil
 	case !errors.Is(err, pgx.ErrNoRows):
-		p.log.WithError(err).WithField("order_id", req.OrderID).Error("failed to look up existing payment")
-		return nil, fmt.Errorf("look up live payment for order %d: %w", req.OrderID, err)
+		p.log.WithError(err).WithField("order_id", orderID).Error("failed to look up existing payment")
+		return nil, fmt.Errorf("look up live payment for order %d: %w", orderID, err)
+	}
+
+	order, err := p.orderClient.Get(ctx, orderID)
+	if err != nil {
+		switch {
+		case errors.Is(err, orderclient.ErrNotFound):
+			return nil, fmt.Errorf("%w: %d", ErrOrderNotFound, orderID)
+		case errors.Is(err, orderclient.ErrUnavailable):
+			return nil, fmt.Errorf("%w: %v", ErrOrderServiceUnavailable, err)
+		default:
+			return nil, fmt.Errorf("get order %d: %w", orderID, err)
+		}
+	}
+
+	if order.Status != "CREATED" && order.Status != "PENDING" {
+		return nil, fmt.Errorf("%w: order %d is %s", ErrOrderNotPayable, orderID, order.Status)
+	}
+	if order.CustomerID <= 0 || !order.TotalAmount.IsPositive() || strings.TrimSpace(order.Currency) == "" {
+		return nil, fmt.Errorf(
+			"%w: order %d has invalid customer, amount or currency",
+			ErrInvalidArgument,
+			orderID,
+		)
 	}
 
 	payment := &model.Payment{
-		OrderID:     req.OrderID,
-		CustomerID:  req.CustomerID,
-		TotalAmount: req.Amount,
-		Currency:    req.Currency,
-		Status:      model.PaymentPending, // Step 1: always start as pending
+		OrderID:     order.ID,
+		CustomerID:  order.CustomerID,
+		TotalAmount: order.TotalAmount,
+		Currency:    order.Currency,
+		Status:      model.PaymentPending,
 	}
 
-	// Step 2: persist the initial record to obtain payment.ID from the database.
+	// Persist first to obtain payment.ID from the database.
 	if err := p.paymentRepository.Create(ctx, payment); err != nil {
 		if isUniqueViolation(err) {
-			// Lost the race against a concurrent delivery of the same event:
-			// the other one won, so return its payment.
-			if live, getErr := p.paymentRepository.GetLiveByOrderID(ctx, req.OrderID); getErr == nil {
+			// Lost the race against a concurrent payment request: return the
+			// payment that won.
+			if live, getErr := p.paymentRepository.GetLiveByOrderID(ctx, orderID); getErr == nil {
 				p.log.WithFields(logrus.Fields{
-					"order_id":   req.OrderID,
+					"order_id":   orderID,
 					"payment_id": live.ID,
 				}).Info("concurrent payment creation detected; reusing the existing payment")
 
@@ -97,13 +131,15 @@ func (p *PaymentService) InitializePayment(
 			}
 		}
 
-		p.log.WithError(err).WithField("order_id", req.OrderID).Error("failed to create payment record")
+		p.log.WithError(err).WithField("order_id", orderID).Error("failed to create payment record")
 		return nil, fmt.Errorf("failed to initialize payment in db: %w", err)
 	}
 
-	// Step 3: ask the gateway for a checkout session. The payment id doubles as
-	// the idempotency key.
-	gatewayResp, err := p.gatewayPaymentRequest(ctx, payment.ID, req)
+	tracing.SetPaymentID(ctx, payment.ID)
+
+	// Ask the gateway for a checkout session. The payment id doubles as the
+	// idempotency key.
+	gatewayResp, err := p.gatewayPaymentRequest(ctx, payment.ID, order)
 	if err != nil {
 		p.log.WithError(err).WithFields(logrus.Fields{
 			"payment_id": payment.ID,
@@ -115,7 +151,6 @@ func (p *PaymentService) InitializePayment(
 		return p.paymentResult(payment, p.paymentGatewayURL), nil
 	}
 
-	// Step 4: handle an immediate rejection reported synchronously.
 	if gatewayResp.IsRejected {
 		payment.Status = model.PaymentFailed
 		if updateErr := p.paymentRepository.Update(ctx, payment); updateErr != nil {
@@ -153,11 +188,11 @@ func (p *PaymentService) pendingRedirectURL(payment *model.Payment) string {
 
 // gatewayPaymentRequest sends an HTTP POST request to the external payment system.
 // It returns a generic response containing the redirect URL and structural transaction status.
-func (p *PaymentService) gatewayPaymentRequest(ctx context.Context, paymentID int64, req schema.CreatePayment) (*schema.GatewayResponse, error) {
+func (p *PaymentService) gatewayPaymentRequest(ctx context.Context, paymentID int64, order *schema.OrderSnapshot) (*schema.GatewayResponse, error) {
 	body := new(schema.CreateGatewayPayment)
-	body.Amount = req.Amount
-	body.OrderID = strconv.FormatInt(req.OrderID, 10)
-	body.Currency = req.Currency
+	body.Amount = order.TotalAmount
+	body.OrderID = strconv.FormatInt(order.ID, 10)
+	body.Currency = order.Currency
 	body.WebhookURL = p.paymentServiceWebhookURL
 
 	// Pass our internal payment ID to map it securely during webhook processing
@@ -219,6 +254,9 @@ func (p *PaymentService) ProcessWebhook(
 		return fmt.Errorf("%w: gateway reported %q", ErrUnsupportedStatus, params.Status)
 	}
 
+	tracing.SetPaymentID(ctx, id)
+	tracing.SetPaymentStatus(ctx, string(status))
+
 	err = p.txManager.WithTransaction(ctx, func(ctx context.Context) error {
 		payment, err := p.paymentRepository.GetByIDForUpdate(ctx, id)
 		if err != nil {
@@ -268,10 +306,11 @@ func (p *PaymentService) ProcessWebhook(
 		}
 
 		if err := p.outboxRepository.Create(ctx, &model.OutboxEvent{
-			OrderID:    payment.OrderID,
-			CustomerID: payment.CustomerID,
-			EventType:  string(eventType),
-			Payload:    payload,
+			OrderID:     payment.OrderID,
+			CustomerID:  payment.CustomerID,
+			EventType:   string(eventType),
+			Payload:     payload,
+			TraceParent: tracing.TraceParent(ctx),
 		}); err != nil {
 			p.log.WithError(err).WithField("payment_id", payment.ID).Error("failed to create outbox record")
 			return fmt.Errorf("create payment outbox event: %w", err)
@@ -282,6 +321,8 @@ func (p *PaymentService) ProcessWebhook(
 	if err != nil {
 		return err
 	}
+
+	tracing.SetPaymentStatus(ctx, string(status))
 
 	p.log.WithFields(logrus.Fields{
 		"payment_id": id,

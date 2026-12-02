@@ -11,11 +11,21 @@ const (
 	PaymentGatewayStatusFailed     = "FAILED"
 )
 
+// CreatePayment is the explicit "start payment" command. The amount, customer
+// and currency are not accepted from the client: payment-service reads them
+// from order-service, otherwise a client could pay an arbitrary amount.
 type CreatePayment struct {
-	OrderID    int64           `json:"order_id"`
-	CustomerID int64           `json:"customer_id"`
-	Currency   string          `json:"currency"`
-	Amount     decimal.Decimal `json:"amount"`
+	OrderID int64 `json:"order_id"`
+}
+
+// OrderSnapshot is the authoritative order data fetched from order-service
+// before a payment is created.
+type OrderSnapshot struct {
+	ID          int64           `json:"id"`
+	CustomerID  int64           `json:"customer_id"`
+	Status      string          `json:"status"`
+	TotalAmount decimal.Decimal `json:"total_amount"`
+	Currency    string          `json:"currency"`
 }
 
 type CreateGatewayPayment struct {
