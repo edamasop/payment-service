@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	orderclient "payment-service/internal/client/order"
 	"payment-service/internal/config"
 	delivery "payment-service/internal/delivery/http"
 	"payment-service/internal/repository"
@@ -16,8 +17,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/edamasop/events"
 	"github.com/edamasop/messaging"
+	lokilog "github.com/edamasop/messaging/logging"
+	"github.com/edamasop/messaging/tracing"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/sirupsen/logrus"
 )
@@ -38,8 +40,45 @@ func Run() {
 	entry := logrus.NewEntry(log)
 	startedAt := time.Now()
 
+	// Logs go to stdout as before; the hook adds a best-effort copy to Loki so
+	// one request can be followed across services and linked from Tempo.
+	if cfg.LokiURL != "" {
+		lokiHook := lokilog.NewLokiHook(cfg.LokiURL, "payment-service")
+		log.AddHook(lokiHook)
+		defer lokiHook.Close()
+		log.WithField("url", cfg.LokiURL).Info("loki log shipping enabled")
+	}
+
+	// Tracing is best-effort: an unreachable Tempo must not keep the service
+	// from starting, so initialization errors are logged and ignored.
+	shutdownTracing, traceErr := tracing.Init(ctx, tracing.Config{
+		ServiceName: "payment-service",
+		Endpoint:    cfg.TracingEndpoint,
+		Environment: cfg.Environment,
+	})
+	if traceErr != nil {
+		log.WithError(traceErr).Warn("tracing initialization failed; continuing without traces")
+	} else {
+		defer func() {
+			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer shutdownCancel()
+			if err := shutdownTracing(shutdownCtx); err != nil {
+				log.WithError(err).Warn("tracer shutdown failed")
+			}
+		}()
+		if cfg.TracingEndpoint != "" {
+			log.WithField("endpoint", cfg.TracingEndpoint).Info("tracing enabled")
+		}
+	}
+
 	// 1. Initialize PostgreSQL
-	dbPool, err := pgxpool.New(ctx, cfg.PostgresDSN)
+	poolConfig, err := pgxpool.ParseConfig(cfg.PostgresDSN)
+	if err != nil {
+		log.Fatalf("Invalid PostgreSQL DSN: %v", err)
+	}
+	poolConfig.ConnConfig.Tracer = tracing.NewPGXTracer()
+
+	dbPool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
 		log.Fatalf("Unable to connect to PostgreSQL: %v", err)
 	}
@@ -51,40 +90,20 @@ func Run() {
 	log.Info("Successfully connected to PostgreSQL")
 
 	repositories := repository.NewRepositories(dbPool)
-	services := service.NewServices(cfg, repositories, log)
 
-	// 2. Consume the order stream: a new order starts its payment.
-	consumer, err := messaging.NewKafkaConsumer(messaging.ConsumerConfig{
-		BootstrapServers: strings.Join(cfg.KafkaBrokers, ","),
-		GroupID:          cfg.KafkaGroupID,
-		Topics:           cfg.KafkaConsumerTopics,
-		EnableLogging:    false,
-		LogOutput:        os.Stdout,
-		ManualCommit:     true,
-		MaxRetries:       3,
-		ErrorBackoff:     2 * time.Second,
-		ReadTimeout:      5 * time.Second,
+	// Payment initiation is a command endpoint, not an event handler: the
+	// client explicitly calls POST /v1/payments. To validate the request,
+	// payment-service reads the authoritative order from order-service.
+	orderClient := orderclient.New(orderclient.Config{
+		BaseURL: cfg.OrderServiceURL,
+		Timeout: cfg.OrderServiceTimeout,
+		Retries: cfg.OrderServiceRetries,
+		Backoff: cfg.OrderServiceBackoff,
+	}, entry)
 
-		EnableDLQ: true,
-		DLQTopic:  cfg.KafkaProducerTopic + ".dlq",
+	services := service.NewServices(cfg, repositories, orderClient, log)
 
-		HealthCheckInterval:       15 * time.Second,
-		UnhealthyFailureThreshold: 5,
-		HealthFailureWindow:       1 * time.Minute,
-	})
-	if err != nil {
-		log.Fatalf("Failed to initialize Kafka consumer: %v", err)
-	}
-
-	orderConsumer := service.NewOrderConsumer(services.Payment, entry)
-	consumer.RegisterHandler(string(events.OrderCreated), orderConsumer.HandleOrderCreated)
-
-	go func() {
-		log.Info("Starting message consumption engine...")
-		consumer.Start(ctx)
-	}()
-
-	// 3. Publish payment events through the transactional outbox.
+	// 2. Publish payment events through the transactional outbox.
 	producer, err := messaging.NewKafkaProducer(messaging.ProducerConfig{
 		BootstrapServers:       strings.Join(cfg.KafkaBrokers, ","),
 		Topic:                  cfg.KafkaProducerTopic,
@@ -108,7 +127,7 @@ func Run() {
 		Monitoring: delivery.MonitoringDeps{
 			Service:  "payment-service",
 			DB:       dbPool,
-			Consumer: consumer,
+			DBStats:  dbPool,
 			Producer: producer,
 			Outbox:   outboxPoller,
 			Log:      entry,
@@ -153,12 +172,9 @@ func Run() {
 	// 2. Let the poller finish the batch it is currently publishing.
 	outboxPoller.Wait()
 
-	// 3. Flush the producer, then stop consuming.
+	// 3. Flush the producer.
 	if err := producer.Close(); err != nil {
 		log.WithError(err).Error("failed to close Kafka producer")
-	}
-	if err := consumer.Close(); err != nil {
-		log.WithError(err).Error("failed to close Kafka consumer")
 	}
 
 	log.Info("shutdown complete")

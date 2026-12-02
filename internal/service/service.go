@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+
+	orderclient "payment-service/internal/client/order"
 	"payment-service/internal/config"
 	"payment-service/internal/repository"
 	"payment-service/internal/schema"
@@ -10,7 +12,9 @@ import (
 )
 
 type Payment interface {
-	InitializePayment(ctx context.Context, payment schema.CreatePayment) (*schema.PaymentResult, error)
+	// InitializePayment is the explicit payment command. The order id is the
+	// only client input; amount/customer/currency are read from order-service.
+	InitializePayment(ctx context.Context, orderID int64) (*schema.PaymentResult, error)
 
 	ProcessWebhook(ctx context.Context, params schema.WebhookParams) error
 
@@ -21,13 +25,18 @@ type Services struct {
 	Payment Payment
 }
 
-func NewServices(cfg *config.Config, repos *repository.Repositories, log *logrus.Logger) *Services {
-
+func NewServices(
+	cfg *config.Config,
+	repos *repository.Repositories,
+	orderClient *orderclient.Client,
+	log *logrus.Logger,
+) *Services {
 	return &Services{
 		Payment: NewPaymentService(
 			repos.Payment,
 			repos.Outbox,
 			repos.TxManager,
+			orderClient,
 			logrus.NewEntry(log),
 			cfg.PaymentWebhookURL,
 			cfg.PaymentGatewayURL,

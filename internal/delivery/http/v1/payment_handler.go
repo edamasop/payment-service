@@ -35,7 +35,7 @@ func (h *PaymentHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.paymentService.InitializePayment(r.Context(), req)
+	res, err := h.paymentService.InitializePayment(r.Context(), req.OrderID)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
@@ -97,8 +97,12 @@ func (h *PaymentHandler) writeServiceError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, service.ErrInvalidArgument), errors.Is(err, service.ErrUnsupportedStatus):
 		writeError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, service.ErrPaymentNotFound):
-		writeError(w, http.StatusNotFound, "payment not found")
+	case errors.Is(err, service.ErrPaymentNotFound), errors.Is(err, service.ErrOrderNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, service.ErrOrderNotPayable):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, service.ErrOrderServiceUnavailable):
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, "internal server error")
 	}
