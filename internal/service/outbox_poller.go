@@ -4,9 +4,11 @@ import (
 	"context"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/edamasop/messaging"
+	"github.com/edamasop/messaging/tracing"
 	"github.com/sirupsen/logrus"
 
 	"payment-service/internal/repository"
@@ -41,6 +43,12 @@ type OutboxPoller struct {
 	maxAttempts    int64
 	retention      time.Duration
 	cleanupPeriod  time.Duration
+
+	// Lifetime counters exposed on /metrics. Gauges alone (pending/parked)
+	// cannot show how much the poller has actually published.
+	published     atomic.Int64
+	publishFailed atomic.Int64
+	parked        atomic.Int64
 
 	wg sync.WaitGroup
 }
@@ -107,7 +115,10 @@ func (p *OutboxPoller) publishBatch(ctx context.Context) error {
 	}
 
 	for _, event := range events {
-		publishCtx, cancel := context.WithTimeout(context.Background(), p.publishTimeout)
+		// Resume the trace that created the outbox row. Without this the
+		// publish (and every downstream consumer) starts a new root trace.
+		baseCtx := tracing.ContextWithTraceParent(context.Background(), event.TraceParent)
+		publishCtx, cancel := context.WithTimeout(baseCtx, p.publishTimeout)
 		// Publish the stored JSON payload, not the outbox row: the row would be
 		// encoded with Go field names (and the real payload base64-encoded).
 		// Keying by order id keeps all events of one order on one partition.
@@ -119,12 +130,15 @@ func (p *OutboxPoller) publishBatch(ctx context.Context) error {
 		)
 		cancel()
 		if err != nil {
+			p.publishFailed.Add(1)
 			// Parked events stay in the table for inspection and are never
 			// claimed again; everything else is retried after the lease
 			// expires.
 			if event.Attempts >= int(p.maxAttempts) {
 				if parkErr := p.repo.Park(ctx, event.ID, err.Error()); parkErr != nil {
 					p.log.WithError(parkErr).WithField("event_id", event.ID).Error("failed to park undeliverable outbox event")
+				} else {
+					p.parked.Add(1)
 				}
 
 				p.log.WithError(err).WithFields(logrus.Fields{
@@ -148,6 +162,7 @@ func (p *OutboxPoller) publishBatch(ctx context.Context) error {
 			p.log.WithError(err).WithField("event_id", event.ID).Error("event was published but could not be marked as published")
 			continue
 		}
+		p.published.Add(1)
 
 		p.log.WithFields(logrus.Fields{
 			"event_id": event.ID,
@@ -183,4 +198,9 @@ func (p *OutboxPoller) cleanup(ctx context.Context) {
 // Snapshot exposes the backlog for the metrics endpoint.
 func (p *OutboxPoller) Snapshot(ctx context.Context) (pending, parked int64, err error) {
 	return p.repo.CountPending(ctx)
+}
+
+// PublishStats returns lifetime publish counters for the metrics endpoint.
+func (p *OutboxPoller) PublishStats() (published, failed, parked int64) {
+	return p.published.Load(), p.publishFailed.Load(), p.parked.Load()
 }
