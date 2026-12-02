@@ -3,7 +3,9 @@ package config
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 	log "github.com/sirupsen/logrus"
@@ -21,9 +23,13 @@ type Config struct {
 
 	KafkaBrokers       []string // Parsed from comma-separated string
 	KafkaProducerTopic string
-	// KafkaConsumerTopics lists every topic this service subscribes to.
-	KafkaConsumerTopics []string
-	KafkaGroupID        string
+
+	// OpenTelemetry / Tempo
+	// TracingEndpoint is the OTLP gRPC address; empty disables export.
+	TracingEndpoint string
+
+	// LokiURL is the Loki base URL; empty disables log shipping.
+	LokiURL string
 
 	// PostgreSQL Configuration
 	PostgresDSN string // Full connection string: postgres://user:pass@host:5432/dbname
@@ -35,6 +41,12 @@ type Config struct {
 	// PaymentWebhookSecret is the shared HMAC-SHA256 key used to verify
 	// gateway callbacks.
 	PaymentWebhookSecret string
+
+	// OrderServiceURL is used to read the authoritative order before a charge.
+	OrderServiceURL     string
+	OrderServiceTimeout time.Duration
+	OrderServiceRetries int
+	OrderServiceBackoff time.Duration
 }
 
 // getEnv checks if an environment variable exists, otherwise returns a default value
@@ -46,6 +58,36 @@ func getEnv(key, defaultValue string) string {
 }
 
 // getEnvAsSlice reads an environment variable and splits it into a slice based on a separator
+func getEnvDuration(key string, defaultValue time.Duration) time.Duration {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return defaultValue
+	}
+
+	value, err := time.ParseDuration(raw)
+	if err != nil {
+		log.WithError(err).WithField("key", key).Warn("invalid duration; using default")
+		return defaultValue
+	}
+
+	return value
+}
+
+func getEnvInt(key string, defaultValue int) int {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return defaultValue
+	}
+
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		log.WithError(err).WithField("key", key).Warn("invalid integer; using default")
+		return defaultValue
+	}
+
+	return value
+}
+
 func getEnvAsSlice(key string, defaultValue []string, sep string) []string {
 	valStr := getEnv(key, "")
 	if valStr == "" {
@@ -63,16 +105,6 @@ func getEnvAsSlice(key string, defaultValue []string, sep string) []string {
 	return items
 }
 
-// consumerTopics supports both the plural key (a list of topics) and the
-// legacy singular one, so existing .env files keep working.
-func consumerTopics() []string {
-	if topics := getEnvAsSlice("KAFKA_CONSUMER_TOPICS", nil, ","); len(topics) > 0 {
-		return topics
-	}
-
-	return getEnvAsSlice("KAFKA_CONSUMER_TOPIC", []string{"order-service"}, ",")
-}
-
 // Validate fails fast on a configuration that cannot possibly work, instead of
 // failing on the first request or the first webhook.
 func (c *Config) Validate() error {
@@ -87,12 +119,6 @@ func (c *Config) Validate() error {
 	if c.KafkaProducerTopic == "" {
 		problems = append(problems, "KAFKA_PRODUCER_TOPIC is required")
 	}
-	if len(c.KafkaConsumerTopics) == 0 {
-		problems = append(problems, "KAFKA_CONSUMER_TOPICS is required")
-	}
-	if c.KafkaGroupID == "" {
-		problems = append(problems, "KAFKA_GROUP_ID is required")
-	}
 	if c.Port == "" {
 		problems = append(problems, "PORT is required")
 	}
@@ -104,6 +130,9 @@ func (c *Config) Validate() error {
 	}
 	if c.PaymentWebhookSecret == "" {
 		problems = append(problems, "PAYMENT_WEBHOOK_SECRET is required")
+	}
+	if strings.TrimSpace(c.OrderServiceURL) == "" {
+		problems = append(problems, "ORDER_SERVICE_URL is required")
 	}
 
 	if len(problems) > 0 {
@@ -136,19 +165,25 @@ func Load() *Config {
 		//RedisPass: getEnv("REDIS_PASS", ""),
 
 		// Kafka Configuration
-		KafkaBrokers:        getEnvAsSlice("KAFKA_BROKERS", []string{"localhost:9092"}, ","),
-		KafkaProducerTopic:  getEnv("KAFKA_PRODUCER_TOPIC", "payment-service"),
-		KafkaConsumerTopics: consumerTopics(),
-		KafkaGroupID:        getEnv("KAFKA_GROUP_ID", "payment-service"),
+		KafkaBrokers:       getEnvAsSlice("KAFKA_BROKERS", []string{"localhost:9092"}, ","),
+		KafkaProducerTopic: getEnv("KAFKA_PRODUCER_TOPIC", "payment-service"),
 
 		// PostgreSQL Configuration
 		// Format: host=localhost user=user password=pass dbname=file_db port=5432 sslmode=disable
 		PostgresDSN: getEnv("POSTGRES_DSN", "host=localhost user=postgres password=postgres dbname=file_db port=5432 sslmode=disable"),
+
+		TracingEndpoint: getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
+		LokiURL:         getEnv("LOKI_URL", ""),
 
 		PaymentGatewayURL: getEnv("PAYMENT_GATEWAY_URL", "http://localhost:8082/v1/charges"),
 		// The gateway has to call us back; localhost is correct for a local
 		// run and wrong inside Docker, where this must be the service name.
 		PaymentWebhookURL:    getEnv("PAYMENT_WEBHOOK_URL", fmt.Sprintf("http://localhost:%s/v1/payments/webhook", port)),
 		PaymentWebhookSecret: getEnv("PAYMENT_WEBHOOK_SECRET", ""),
+
+		OrderServiceURL:     getEnv("ORDER_SERVICE_URL", "http://localhost:8080"),
+		OrderServiceTimeout: getEnvDuration("ORDER_SERVICE_TIMEOUT", 3*time.Second),
+		OrderServiceRetries: getEnvInt("ORDER_SERVICE_RETRIES", 2),
+		OrderServiceBackoff: getEnvDuration("ORDER_SERVICE_BACKOFF", 200*time.Millisecond),
 	}
 }
