@@ -4,7 +4,7 @@ import (
 	"net/http"
 
 	"github.com/edamasop/auth/auth"
-	"github.com/edamasop/messaging/tracing"
+	"github.com/edamasop/observability/tracing"
 
 	v1 "payment-service/internal/delivery/http/v1"
 )

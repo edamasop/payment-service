@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/edamasop/messaging/tracing"
+	"github.com/edamasop/observability/tracing"
 	"github.com/sirupsen/logrus"
 
 	"payment-service/internal/schema"
