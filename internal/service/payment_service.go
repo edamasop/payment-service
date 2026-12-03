@@ -13,6 +13,7 @@ import (
 	"payment-service/internal/schema"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/edamasop/events"
 	"github.com/edamasop/messaging"
@@ -56,7 +57,7 @@ func NewPaymentService(
 		orderClient:              orderClient,
 		paymentServiceWebhookURL: paymentServiceWebhookURL,
 		paymentGatewayURL:        paymentGatewayURL,
-		client:                   &http.Client{Transport: tracing.HTTPTransport(nil)},
+		client:                   &http.Client{Transport: tracing.HTTPTransport(nil), Timeout: 10 * time.Second},
 		log:                      log.WithFields(logrus.Fields{"service": "payment_service"}),
 	}
 }
@@ -70,6 +71,8 @@ func NewPaymentService(
 func (p *PaymentService) InitializePayment(
 	ctx context.Context,
 	orderID int64,
+	customerID int64,
+	isAdmin bool,
 ) (*schema.PaymentResult, error) {
 	if orderID <= 0 {
 		return nil, fmt.Errorf("%w: order_id must be positive", ErrInvalidArgument)
@@ -105,7 +108,10 @@ func (p *PaymentService) InitializePayment(
 		}
 	}
 
-	if order.Status != "CREATED" && order.Status != "PENDING" {
+	if !isAdmin && order.CustomerID != customerID {
+		return nil, fmt.Errorf("%w: order %d belongs to another customer", ErrForbidden, orderID)
+	}
+	if order.Status != "CREATED" && order.Status != "PENDING" && order.Status != "PAYMENT_FAILED" {
 		return nil, fmt.Errorf("%w: order %d is %s", ErrOrderNotPayable, orderID, order.Status)
 	}
 	if order.CustomerID <= 0 || !order.TotalAmount.IsPositive() || strings.TrimSpace(order.Currency) == "" {
@@ -241,6 +247,84 @@ func (p *PaymentService) gatewayPaymentRequest(ctx context.Context, paymentID in
 	}
 
 	return &gatewayResp, nil
+}
+
+// Refund marks a successful payment as refunded and emits payment.refunded.
+// The mock gateway has no refund API, so this is a local ledger operation; a
+// real integration would call the provider here before committing.
+func (p *PaymentService) Refund(
+	ctx context.Context,
+	orderID int64,
+	customerID int64,
+	isAdmin bool,
+) (*schema.PaymentResult, error) {
+	payment, err := p.paymentRepository.GetByOrderID(ctx, orderID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrPaymentNotFound
+		}
+		return nil, fmt.Errorf("get payment for order %d: %w", orderID, err)
+	}
+	if !isAdmin && payment.CustomerID != customerID {
+		return nil, fmt.Errorf("%w: payment belongs to another customer", ErrForbidden)
+	}
+	if payment.Status == model.PaymentRefunded {
+		return p.paymentResult(payment, ""), nil
+	}
+	if payment.Status != model.PaymentSuccess {
+		return nil, fmt.Errorf("%w: payment %d is %s", ErrPaymentNotRefundable, payment.ID, payment.Status)
+	}
+
+	err = p.txManager.WithTransaction(ctx, func(ctx context.Context) error {
+		locked, err := p.paymentRepository.GetByIDForUpdate(ctx, payment.ID)
+		if err != nil {
+			return err
+		}
+		if locked.Status == model.PaymentRefunded {
+			payment = locked
+			return nil
+		}
+		if locked.Status != model.PaymentSuccess {
+			return fmt.Errorf("%w: payment %d is %s", ErrPaymentNotRefundable, locked.ID, locked.Status)
+		}
+
+		locked.Status = model.PaymentRefunded
+
+		payload, err := json.Marshal(events.PaymentPayload{
+			ID:          locked.ID,
+			OrderID:     locked.OrderID,
+			CustomerID:  locked.CustomerID,
+			Status:      string(locked.Status),
+			TotalAmount: locked.TotalAmount,
+			Currency:    locked.Currency,
+		})
+		if err != nil {
+			return err
+		}
+
+		if err := p.paymentRepository.Update(ctx, locked); err != nil {
+			return err
+		}
+		if err := p.outboxRepository.Create(ctx, &model.OutboxEvent{
+			OrderID:       locked.OrderID,
+			CustomerID:    locked.CustomerID,
+			EventType:     string(events.PaymentStatusRefunded),
+			Payload:       payload,
+			TraceParent:   tracing.TraceParent(ctx),
+			EventID:       messaging.NewEventID(),
+			CorrelationID: "order-" + strconv.FormatInt(locked.OrderID, 10),
+		}); err != nil {
+			return err
+		}
+
+		payment = locked
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return p.paymentResult(payment, ""), nil
 }
 
 // ProcessWebhook applies an asynchronous gateway notification.

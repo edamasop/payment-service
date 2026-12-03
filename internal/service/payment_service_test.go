@@ -121,7 +121,7 @@ func TestInitializePaymentValidation(t *testing.T) {
 				"http://gateway.invalid",
 			)
 
-			result, err := service.InitializePayment(context.Background(), tt.orderID)
+			result, err := service.InitializePayment(context.Background(), tt.orderID, 0, true)
 
 			if tt.wantErrIs != nil && !errors.Is(err, tt.wantErrIs) {
 				t.Fatalf("expected %v, got %v", tt.wantErrIs, err)

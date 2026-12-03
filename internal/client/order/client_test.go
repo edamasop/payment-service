@@ -118,3 +118,41 @@ func TestClientGet(t *testing.T) {
 		})
 	}
 }
+
+func TestClientCircuitBreaker(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	client := New(Config{
+		BaseURL:          server.URL,
+		Timeout:          time.Second,
+		Retries:          0,
+		Backoff:          time.Millisecond,
+		FailureThreshold: 1,
+		OpenTimeout:      time.Hour,
+	}, logrus.NewEntry(logrus.New()))
+
+	if _, err := client.Get(context.Background(), 42); err == nil {
+		t.Fatal("expected first call to fail")
+	}
+	if _, err := client.Get(context.Background(), 42); err == nil {
+		t.Fatal("expected open circuit to fail")
+	}
+	if calls != 1 {
+		t.Fatalf("open circuit should not call the server again, calls=%d", calls)
+	}
+}
+
+func TestClientCircuitBreakerUsesDefaultSettings(t *testing.T) {
+	client := New(Config{BaseURL: "http://orders"}, logrus.NewEntry(logrus.New()))
+	if client.failureThreshold != 5 {
+		t.Fatalf("default failure threshold = %d, want 5", client.failureThreshold)
+	}
+	if client.openTimeout != 5*time.Second {
+		t.Fatalf("default open timeout = %s, want 5s", client.openTimeout)
+	}
+}

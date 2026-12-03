@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/edamasop/messaging/tracing"
@@ -32,18 +33,28 @@ var (
 // all environment-driven, so the dependency behaves predictably in local,
 // Docker and lab environments.
 type Config struct {
-	BaseURL string
-	Timeout time.Duration
-	Retries int
-	Backoff time.Duration
+	BaseURL          string
+	Timeout          time.Duration
+	Retries          int
+	Backoff          time.Duration
+	AuthToken        string
+	FailureThreshold int
+	OpenTimeout      time.Duration
 }
 
 type Client struct {
-	baseURL string
-	http    *http.Client
-	retries int
-	backoff time.Duration
-	log     *logrus.Entry
+	baseURL   string
+	http      *http.Client
+	retries   int
+	backoff   time.Duration
+	authToken string
+	log       *logrus.Entry
+
+	mu               sync.Mutex
+	failures         int
+	failureThreshold int
+	openTimeout      time.Duration
+	openUntil        time.Time
 }
 
 func New(cfg Config, log *logrus.Entry) *Client {
@@ -61,6 +72,14 @@ func New(cfg Config, log *logrus.Entry) *Client {
 	if backoff <= 0 {
 		backoff = 200 * time.Millisecond
 	}
+	failureThreshold := cfg.FailureThreshold
+	if failureThreshold <= 0 {
+		failureThreshold = 5
+	}
+	openTimeout := cfg.OpenTimeout
+	if openTimeout <= 0 {
+		openTimeout = 5 * time.Second
+	}
 
 	return &Client{
 		baseURL: strings.TrimRight(cfg.BaseURL, "/"),
@@ -68,9 +87,12 @@ func New(cfg Config, log *logrus.Entry) *Client {
 			Timeout:   timeout,
 			Transport: tracing.HTTPTransport(nil),
 		},
-		retries: retries,
-		backoff: backoff,
-		log:     log.WithField("client", "order-service"),
+		retries:          retries,
+		backoff:          backoff,
+		authToken:        cfg.AuthToken,
+		failureThreshold: failureThreshold,
+		openTimeout:      openTimeout,
+		log:              log.WithField("client", "order-service"),
 	}
 }
 
@@ -79,6 +101,10 @@ func New(cfg Config, log *logrus.Entry) *Client {
 func (c *Client) Get(ctx context.Context, orderID int64) (*schema.OrderSnapshot, error) {
 	if orderID <= 0 {
 		return nil, fmt.Errorf("order id must be positive")
+	}
+
+	if c.breakerOpen() {
+		return nil, fmt.Errorf("%w: circuit breaker is open", ErrUnavailable)
 	}
 
 	var lastErr error
@@ -101,6 +127,7 @@ func (c *Client) Get(ctx context.Context, orderID int64) (*schema.OrderSnapshot,
 
 		order, retryable, err := c.get(ctx, orderID)
 		if err == nil {
+			c.recordSuccess()
 			return order, nil
 		}
 		if !retryable {
@@ -110,7 +137,32 @@ func (c *Client) Get(ctx context.Context, orderID int64) (*schema.OrderSnapshot,
 		lastErr = err
 	}
 
+	c.recordFailure()
 	return nil, fmt.Errorf("%w: %v", ErrUnavailable, lastErr)
+}
+
+func (c *Client) breakerOpen() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return !c.openUntil.IsZero() && time.Now().Before(c.openUntil)
+}
+
+func (c *Client) recordSuccess() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.failures = 0
+	c.openUntil = time.Time{}
+}
+
+func (c *Client) recordFailure() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.failures++
+	if c.failures >= c.failureThreshold {
+		c.openUntil = time.Now().Add(c.openTimeout)
+		c.failures = 0
+	}
 }
 
 func (c *Client) get(ctx context.Context, orderID int64) (*schema.OrderSnapshot, bool, error) {
@@ -121,6 +173,9 @@ func (c *Client) get(ctx context.Context, orderID int64) (*schema.OrderSnapshot,
 		return nil, false, fmt.Errorf("build order request: %w", err)
 	}
 	request.Header.Set("Accept", "application/json")
+	if c.authToken != "" {
+		request.Header.Set("Authorization", "Bearer "+c.authToken)
+	}
 
 	response, err := c.http.Do(request)
 	if err != nil {

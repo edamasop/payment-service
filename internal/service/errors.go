@@ -24,4 +24,10 @@ var (
 
 	// ErrOrderServiceUnavailable means order-service could not be reached.
 	ErrOrderServiceUnavailable = errors.New("order service unavailable")
+
+	// ErrForbidden means the authenticated customer does not own the resource.
+	ErrForbidden = errors.New("forbidden")
+
+	// ErrPaymentNotRefundable means only a successful payment can be refunded.
+	ErrPaymentNotRefundable = errors.New("payment is not refundable")
 )

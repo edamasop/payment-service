@@ -13,6 +13,7 @@ const (
 	PaymentPending   PaymentStatus = "pending"
 	PaymentFailed    PaymentStatus = "failed"
 	PaymentCancelled PaymentStatus = "cancelled"
+	PaymentRefunded  PaymentStatus = "refunded"
 )
 
 type Payment struct {

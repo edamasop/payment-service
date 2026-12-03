@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/edamasop/auth/auth"
 	"github.com/edamasop/messaging"
 	lokilog "github.com/edamasop/messaging/logging"
 	"github.com/edamasop/messaging/tracing"
@@ -94,11 +95,20 @@ func Run() {
 	// Payment initiation is a command endpoint, not an event handler: the
 	// client explicitly calls POST /v1/payments. To validate the request,
 	// payment-service reads the authoritative order from order-service.
+	authManager := auth.NewManager(cfg.AuthJWTSecret, 24*time.Hour)
+	// Internal read of order-service uses a short-lived admin token: the
+	// payment service has no end-user token when it validates an order.
+	serviceToken, err := authManager.Issue(1, "payment-service", auth.RoleAdmin)
+	if err != nil {
+		log.Fatalf("issue service token: %v", err)
+	}
+
 	orderClient := orderclient.New(orderclient.Config{
-		BaseURL: cfg.OrderServiceURL,
-		Timeout: cfg.OrderServiceTimeout,
-		Retries: cfg.OrderServiceRetries,
-		Backoff: cfg.OrderServiceBackoff,
+		BaseURL:   cfg.OrderServiceURL,
+		Timeout:   cfg.OrderServiceTimeout,
+		Retries:   cfg.OrderServiceRetries,
+		Backoff:   cfg.OrderServiceBackoff,
+		AuthToken: serviceToken,
 	}, entry)
 
 	services := service.NewServices(cfg, repositories, orderClient, log)
@@ -122,8 +132,9 @@ func Run() {
 	outboxPoller := service.NewOutboxPoller(repositories.Outbox, producer, entry)
 	outboxPoller.Start(ctx)
 
-	handlerChain := delivery.NewRouter(delivery.NewHandlers(services, cfg.PaymentWebhookSecret), delivery.Options{
+	handlerChain := delivery.NewRouter(delivery.NewHandlers(services, cfg.PaymentWebhookSecret, repositories.Idempotency), delivery.Options{
 		AllowedOrigins: cfg.AllowedOrigins,
+		Auth:           authManager,
 		Monitoring: delivery.MonitoringDeps{
 			Service:  "payment-service",
 			DB:       dbPool,

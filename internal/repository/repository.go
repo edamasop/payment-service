@@ -22,6 +22,11 @@ type Payment interface {
 	Delete(ctx context.Context, id int64) error
 }
 
+// Idempotency stores the first response for a customer-scoped API key.
+type Idempotency interface {
+	Execute(ctx context.Context, ownerID int64, key, requestHash string, action func(context.Context) (int, []byte, error)) (status int, response []byte, replayed bool, err error)
+}
+
 type Outbox interface {
 	Create(ctx context.Context, event *model.OutboxEvent) error
 	GetByID(ctx context.Context, id int64) (*model.OutboxEvent, error)
@@ -36,15 +41,17 @@ type Outbox interface {
 }
 
 type Repositories struct {
-	Payment   Payment
-	Outbox    Outbox
-	TxManager TxManager
+	Payment     Payment
+	Idempotency Idempotency
+	Outbox      Outbox
+	TxManager   TxManager
 }
 
 func NewRepositories(db *pgxpool.Pool) *Repositories {
 	return &Repositories{
-		Payment:   postgres.NewPaymentRepository(db),
-		Outbox:    postgres.NewOutboxRepository(db),
-		TxManager: postgres.NewTxManager(db),
+		Payment:     postgres.NewPaymentRepository(db),
+		Idempotency: postgres.NewIdempotencyRepository(db),
+		Outbox:      postgres.NewOutboxRepository(db),
+		TxManager:   postgres.NewTxManager(db),
 	}
 }

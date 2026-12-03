@@ -14,7 +14,9 @@ import (
 type Payment interface {
 	// InitializePayment is the explicit payment command. The order id is the
 	// only client input; amount/customer/currency are read from order-service.
-	InitializePayment(ctx context.Context, orderID int64) (*schema.PaymentResult, error)
+	InitializePayment(ctx context.Context, orderID, customerID int64, isAdmin bool) (*schema.PaymentResult, error)
+
+	Refund(ctx context.Context, orderID, customerID int64, isAdmin bool) (*schema.PaymentResult, error)
 
 	ProcessWebhook(ctx context.Context, params schema.WebhookParams) error
 

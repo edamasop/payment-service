@@ -3,6 +3,7 @@ module payment-service
 go 1.26
 
 require (
+	github.com/edamasop/auth v0.0.0
 	github.com/edamasop/messaging v0.0.0-20260725181826-8ff0ed2e25db
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/joho/godotenv v1.5.1
@@ -22,3 +23,5 @@ require (
 	golang.org/x/sys v0.13.0 // indirect
 	golang.org/x/text v0.29.0 // indirect
 )
+
+replace github.com/edamasop/auth => ../auth-service
