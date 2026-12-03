@@ -15,17 +15,25 @@ import (
 	"strings"
 
 	"github.com/edamasop/events"
+	"github.com/edamasop/messaging"
 	"github.com/edamasop/messaging/tracing"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/sirupsen/logrus"
 )
 
+// OrderReader is the small read surface payment-service needs from
+// order-service. Keeping it an interface makes the validation logic testable
+// without an HTTP server.
+type OrderReader interface {
+	Get(ctx context.Context, orderID int64) (*schema.OrderSnapshot, error)
+}
+
 type PaymentService struct {
 	paymentRepository        repository.Payment
 	outboxRepository         repository.Outbox
 	txManager                repository.TxManager
-	orderClient              *orderclient.Client
+	orderClient              OrderReader
 	log                      *logrus.Entry
 	client                   *http.Client
 	paymentServiceWebhookURL string
@@ -36,7 +44,7 @@ func NewPaymentService(
 	paymentRepository repository.Payment,
 	outboxRepository repository.Outbox,
 	txManager repository.TxManager,
-	orderClient *orderclient.Client,
+	orderClient OrderReader,
 	log *logrus.Entry,
 	paymentServiceWebhookURL string,
 	paymentGatewayURL string,
@@ -306,11 +314,13 @@ func (p *PaymentService) ProcessWebhook(
 		}
 
 		if err := p.outboxRepository.Create(ctx, &model.OutboxEvent{
-			OrderID:     payment.OrderID,
-			CustomerID:  payment.CustomerID,
-			EventType:   string(eventType),
-			Payload:     payload,
-			TraceParent: tracing.TraceParent(ctx),
+			OrderID:       payment.OrderID,
+			CustomerID:    payment.CustomerID,
+			EventType:     string(eventType),
+			Payload:       payload,
+			TraceParent:   tracing.TraceParent(ctx),
+			EventID:       messaging.NewEventID(),
+			CorrelationID: "order-" + strconv.FormatInt(payment.OrderID, 10),
 		}); err != nil {
 			p.log.WithError(err).WithField("payment_id", payment.ID).Error("failed to create outbox record")
 			return fmt.Errorf("create payment outbox event: %w", err)
