@@ -1,0 +1,178 @@
+---
+openapi: 3.0.3
+info:
+  title: Payment Service API
+  version: 1.0.0
+  description: Start payments, check payment status, and request refunds. The gateway
+    webhook is public and requires an HMAC signature.
+servers:
+- url: http://localhost:8083
+  description: payment-service
+security:
+- bearerAuth: []
+tags:
+- name: payments
+paths:
+  "/v1/payments":
+    post:
+      tags:
+      - payments
+      summary: Start a payment for an owned order
+      description: Repeating the same request with the same customer-scoped key replays
+        the original response. Reusing that key with a different order returns 409.
+      parameters:
+      - "$ref": "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - order_id
+              properties:
+                order_id:
+                  type: integer
+                  format: int64
+      responses:
+        '201':
+          description: Payment session
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Payment"
+        '403':
+          description: Order belongs to another customer
+        '409':
+          description: Order is not payable
+  "/v1/payments/orders/{order_id}":
+    get:
+      tags:
+      - payments
+      summary: Payment status for an order
+      parameters:
+      - name: order_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '200':
+          description: Payment status
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/PaymentStatus"
+        '404':
+          description: Not found or not owned by the caller
+  "/v1/payments/orders/{order_id}/refund":
+    post:
+      tags:
+      - payments
+      summary: Refund a successful payment
+      description: The current mock provider updates the local payment ledger and
+        emits payment.refunded; no real funds are moved.
+      parameters:
+      - name: order_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '200':
+          description: Refunded payment
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Payment"
+        '409':
+          description: Payment is not refundable
+  "/v1/payments/webhook":
+    post:
+      tags:
+      - payments
+      security: []
+      summary: Signed gateway callback
+      parameters:
+      - name: X-Signature
+        in: header
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - payment_id
+              - order_id
+              - status
+              properties:
+                payment_id:
+                  type: string
+                order_id:
+                  type: string
+                status:
+                  type: string
+                  enum:
+                  - SUCCESSFUL
+                  - FAILED
+      responses:
+        '200':
+          description: Applied or ignored as duplicate
+        '401':
+          description: Invalid signature
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema:
+        type: string
+        maxLength: 128
+  schemas:
+    Payment:
+      type: object
+      properties:
+        payment_id:
+          type: integer
+          format: int64
+        order_id:
+          type: integer
+          format: int64
+        customer_id:
+          type: integer
+          format: int64
+        status:
+          type: string
+          enum:
+          - pending
+          - success
+          - failed
+          - cancelled
+          - refunded
+        redirect_url:
+          type: string
+    PaymentStatus:
+      type: object
+      properties:
+        customer_id:
+          type: integer
+          format: int64
+        order_id:
+          type: string
+        status:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
